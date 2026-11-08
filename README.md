@@ -5,6 +5,11 @@
 - Editing hostname: wsxrfv9090-omarchy
 - Editing session ID: codex:01a1726d-fb1a-7d80-bee3-102f33fa26a5
 
+- Editor: Codex
+- Updated at: 2026-11-07T22:30:59-08:00
+- Editing hostname: wsxrfv9090-omarchy
+- Editing session ID: codex:01a1b9c2-80b0-7f10-a2ee-6289ff624330
+
 > **Aura around uv：在不替代 uv 的前提下，为机器相关依赖、项目拓扑和共享环境增加一层可验证的路由。**
 
 Aurauv 是面向 ML 项目的 `uv` 包装层。它保留 `uv` 负责的依赖解析、锁文件、环境同步和 Python 管理，只补上 `uv` 本身不会替项目决定的部分：
@@ -22,6 +27,32 @@ Aurauv 是面向 ML 项目的 `uv` 包装层。它保留 `uv` 负责的依赖解
 ---
 
 ## 1. 使用方式
+
+### Run a Python file
+
+In an Aurauv-managed project, run a Python file with:
+
+```bash
+aurauv test1.py
+aurauv tools/check.py --output result.json
+```
+
+The shortcut uses the existing project environment (normally the workspace
+owner's `.venv`) and retains provider runtime setup, including CUDA library paths.
+Activating that environment first is optional. Relative paths follow the working
+directory; quoted paths with spaces also work. Everything after the filename is
+passed to the script, so `aurauv test1.py --help` invokes the script's help.
+
+It runs Python through the existing `run --no-sync` pipeline, with automatic
+Python installation, uv updates, provider repair, and Aurauv state writes disabled
+for this shortcut. It does not synchronize dependencies or create an environment.
+If the environment is missing, prepare it explicitly with `aurauv sync` and retry.
+Inline script dependency metadata is treated as ordinary Python comments.
+
+Existing commands such as `aurauv run python test1.py`,
+`aurauv run --no-sync python test1.py`, and `aurauv sync` retain their behavior.
+Use the explicit `run` form for isolated execution, current-interpreter targets,
+or `--aura-no-route` bypass.
 
 ### 1.1 最舒服的日常入口
 

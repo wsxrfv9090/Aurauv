@@ -344,7 +344,8 @@ def test_native_probe_receives_runtime_environment(tmp_path, monkeypatch):
     assert calls[0]['env']['LD_LIBRARY_PATH'] == '/runtime/lib'
 
 
-def test_runtime_environment_reaches_managed_run_and_import_checks(tmp_path, uv_path, monkeypatch):
+@pytest.mark.parametrize("shortcut", [False, True])
+def test_runtime_environment_reaches_managed_run_and_import_checks(tmp_path, uv_path, monkeypatch, shortcut):
     from aurauv.engine import AurauvEngine
     from aurauv.models import VerificationResult
     from aurauv.providers.llama_cpp import LlamaCppProvider
@@ -365,9 +366,9 @@ def test_runtime_environment_reaches_managed_run_and_import_checks(tmp_path, uv_
         assert python.parent.parent == tmp_path / '.venv'
         return {'AURA_TEST_RUNTIME': 'ready'}
     monkeypatch.setattr(LlamaCppProvider, 'runtime_environment', runtime)
-    engine = AurauvEngine(parse_invocation([
-        'run', '--no-sync', '--offline', 'python', '-c',
-        'import runtime_check; print("runtime environment propagated")',
-    ]), cwd=tmp_path)
+    script = tmp_path / 'runtime_probe.py'
+    script.write_text('import runtime_check; print("runtime environment propagated")\n')
+    arguments = [str(script)] if shortcut else ['run', '--no-sync', 'python', str(script)]
+    engine = AurauvEngine(parse_invocation(['--offline', *arguments]), cwd=tmp_path)
     assert engine.execute() == 0
     assert 'AURA_TEST_RUNTIME' not in os.environ

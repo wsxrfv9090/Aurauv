@@ -24,6 +24,10 @@ Aurauv — uv 外面的机器路由与 workspace 环境所有权层
   aurauv run pytest
   aurauv lock --check
 
+Run a Python file in the existing project environment:
+  aurauv script.py [script arguments...]
+  Skips dependency synchronization and automatic setup; keeps provider runtime settings.
+
 Aurauv 参数必须放在 uv 子命令之前：
   aurauv --aura-device cpu sync
   aurauv --aura-device cuda --aura-fallback cpu sync

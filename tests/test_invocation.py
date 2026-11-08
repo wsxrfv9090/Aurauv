@@ -106,3 +106,40 @@ def test_current_global_value_options_do_not_hide_the_command(option, value) -> 
     assert parsed.command_index == 2
     assert parsed.uv_args == (option, value, "sync")
     assert parsed.aura.no_input is True
+
+
+@pytest.mark.parametrize("script", ["test1.py", "./tools/check.py", "/tmp/a file.py", "check.PY"])
+def test_python_file_shortcut_preserves_child_argument_boundary(script):
+    child = ["--help", "--aura-no-route", "--isolated", "--", "two words"]
+    parsed = parse_invocation([script, *child])
+    assert parsed.script_path == script
+    assert parsed.command == "run"
+    assert parsed.command_index == 0
+    assert parsed.uv_args == ("run", "--no-sync", "python", script, *child)
+    assert parsed.aura.no_route is False
+
+
+def test_shortcut_retains_wrapper_and_global_options():
+    parsed = parse_invocation([
+        "--aura-device", "cuda", "--offline", "--project", "project.py",
+        "script.py", "--aura-device", "cpu",
+    ])
+    assert parsed.aura.route_overrides == {"accelerator": "cuda"}
+    assert parsed.command_index == 3
+    assert parsed.uv_args == (
+        "--offline", "--project", "project.py", "run", "--no-sync", "python",
+        "script.py", "--aura-device", "cpu",
+    )
+
+
+@pytest.mark.parametrize("arguments", [
+    ["run", "python", "test1.py"],
+    ["run", "--no-sync", "python", "test1.py"],
+    ["sync"], ["future-command", "test1.py"],
+    ["--project", "project.py", "sync"],
+    ["--", "test1.py"],
+])
+def test_explicit_commands_and_option_values_are_not_shortcuts(arguments):
+    parsed = parse_invocation(arguments)
+    assert parsed.script_path is None
+    assert parsed.uv_args == tuple(arguments)

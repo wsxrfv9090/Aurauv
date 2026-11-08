@@ -187,6 +187,12 @@ _READ_ONLY_CAPABILITIES = ExecutionCapabilities(False, False, False, False, Fals
 
 
 class AurauvEngine:
+    """Own one invocation's project context, providers, and execution capabilities.
+
+    Construction locates uv. Execution prepares the owner environment context,
+    then delegates commands and runtime checks under the invocation's policy.
+    """
+
     def __init__(
         self,
         parsed: ParsedInvocation,
@@ -209,6 +215,9 @@ class AurauvEngine:
         self.capabilities = _FULL_CAPABILITIES
 
     def _execution_capabilities(self) -> ExecutionCapabilities:
+        """Limit shorthand to existing-environment execution and retain uv policies."""
+        if self.parsed.script_path is not None:
+            return _READ_ONLY_CAPABILITIES
         option_view = (
             self._run_option_view()
             if self.parsed.command == "run"
@@ -224,6 +233,12 @@ class AurauvEngine:
         target: str | None = None,
         capabilities: ExecutionCapabilities | None = None,
     ) -> None:
+        """Resolve ownership, runtime, and providers before executing a command.
+
+        Explicit commands may authorize Python installation or uv updates.
+        Python-file shorthand requires an existing owner environment and disables
+        those setup actions while retaining provider runtime preparation.
+        """
         if self.topology is not None:
             return
         self.capabilities = capabilities or self.capabilities
@@ -301,6 +316,17 @@ class AurauvEngine:
                 else True
             ),
         )
+        if self.parsed.script_path is not None:
+            self.environment = environment_identity(
+                config, target="project", uv_args=topology_args,
+                current_prefix=Path(sys.prefix),
+            )
+            if not environment_python(self.environment).is_file():
+                raise AurauvError(
+                    f"No usable Python environment exists at {self.environment.path}. "
+                    f"Run `aurauv sync` from {config.owner_root} to prepare it, "
+                    "then retry the script. No environment was created."
+                )
         self.uv_version_text = ensure_uv_version(
             self.uv, config, self.effective_aura, self.runner
         )
@@ -312,7 +338,7 @@ class AurauvEngine:
             self.runner,
             target=selected_target,
         )
-        self.environment = environment_identity(
+        self.environment = self.environment or environment_identity(
             config,
             target=selected_target,
             uv_args=topology_args,
@@ -781,7 +807,21 @@ class AurauvEngine:
         return completed.returncode
 
     def execute(self) -> int:
+        """Dispatch a command, preserving shorthand's existing-environment boundary."""
         command = self.parsed.command
+        if self.parsed.script_path is not None and (
+            self.parsed.aura.no_route
+            or self.parsed.aura.target != "project"
+            or any(
+                contains_option(self._run_option_view(), flag)
+                for flag in _RUN_EPHEMERAL_FLAGS
+            )
+        ):
+            raise AurauvError(
+                "Python-file shorthand uses the managed project environment. "
+                "Use explicit `aurauv run ...` for bypass, current-interpreter, "
+                "or isolated execution."
+            )
         if self.parsed.aura.no_route:
             return self.passthrough()
         if command not in _MANAGED_COMMANDS:

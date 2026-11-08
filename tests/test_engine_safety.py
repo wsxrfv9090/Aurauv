@@ -71,6 +71,39 @@ def test_normal_sync_keeps_existing_mutating_capabilities(
     assert capabilities.may_write_state is True
 
 
+def test_script_shortcut_disables_setup_even_with_explicit_setup_flags(tmp_path, uv_path, monkeypatch):
+    engine = _engine(
+        ["--aura-yes", "--aura-install-python", "--aura-update-uv", "app.py"],
+        tmp_path=tmp_path, uv_path=uv_path, monkeypatch=monkeypatch,
+    )
+    capabilities = engine._execution_capabilities()
+    assert not any((
+        capabilities.may_update_uv, capabilities.may_install_python,
+        capabilities.may_refresh_member_locks, capabilities.may_repair_providers,
+        capabilities.may_resync_fallback, capabilities.may_write_state,
+    ))
+
+
+def test_explicit_run_no_sync_keeps_existing_bootstrap_policy(tmp_path, uv_path, monkeypatch):
+    engine = _engine(
+        ["run", "--no-sync", "python", "app.py"],
+        tmp_path=tmp_path, uv_path=uv_path, monkeypatch=monkeypatch,
+    )
+    capabilities = engine._execution_capabilities()
+    assert capabilities.may_install_python is True
+    assert capabilities.may_update_uv is True
+
+
+@pytest.mark.parametrize("prefix", [
+    ["--aura-no-route"], ["--aura-target", "current"], ["--isolated"], ["--script"],
+])
+def test_shortcut_requires_explicit_run_for_other_execution_modes(prefix, tmp_path, uv_path, monkeypatch):
+    engine = _engine([*prefix, "app.py"], tmp_path=tmp_path, uv_path=uv_path, monkeypatch=monkeypatch)
+    monkeypatch.setattr(engine, "passthrough", lambda: pytest.fail("bypassed shortcut policy"))
+    with pytest.raises(AurauvError, match="Use explicit `aurauv run"):
+        engine.execute()
+
+
 @pytest.mark.parametrize("flag", ["--locked", "--frozen"])
 def test_constrained_sync_verifies_without_repair_resync_or_state_write(
     flag: str,

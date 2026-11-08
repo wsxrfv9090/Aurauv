@@ -79,6 +79,12 @@ def _assignment(value: str, *, option: str) -> tuple[str, str]:
 
 
 def parse_invocation(argv: Sequence[str]) -> ParsedInvocation:
+    """Parse wrapper options and expand a leading Python file into a no-sync run.
+
+    The script and everything following it are forwarded as child arguments.
+    Explicit uv commands retain their original argument stream and behavior.
+    """
+
     raw = list(argv)
     uv_args: list[str] = []
     route_overrides: dict[str, str] = {}
@@ -95,6 +101,7 @@ def parse_invocation(argv: Sequence[str]) -> ParsedInvocation:
     command: str | None = None
     command_index: int | None = None
     special: tuple[str, ...] | None = None
+    script_path: str | None = None
     index = 0
     while index < len(raw):
         token = raw[index]
@@ -178,6 +185,15 @@ def parse_invocation(argv: Sequence[str]) -> ParsedInvocation:
             index += 1
             continue
 
+        if not token.startswith("-") and token.lower().endswith(".py"):
+            script_path = token
+            command = "run"
+            command_index = len(uv_args)
+            # Explicit Python execution keeps inline script dependency metadata
+            # from creating an isolated environment or triggering installation.
+            uv_args.extend(("run", "--no-sync", "python", *raw[index:]))
+            break
+
         uv_args.append(token)
         # The first positional token is the command boundary, even for future
         # uv commands. Never consume Aura flags from their argument stream.
@@ -204,4 +220,5 @@ def parse_invocation(argv: Sequence[str]) -> ParsedInvocation:
         command=command,
         command_index=command_index,
         special_command=special,
+        script_path=script_path,
     )

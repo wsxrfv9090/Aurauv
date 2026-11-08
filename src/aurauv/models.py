@@ -93,11 +93,14 @@ class AuraOptions:
 
 @dataclass(frozen=True, slots=True)
 class ParsedInvocation:
+    """Retain uv arguments and identify Python-file shorthand for launch policy."""
+
     aura: AuraOptions
     uv_args: tuple[str, ...]
     command: str | None
     command_index: int | None
     special_command: tuple[str, ...] | None
+    script_path: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
