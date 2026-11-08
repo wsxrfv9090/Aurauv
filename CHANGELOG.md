@@ -1,6 +1,13 @@
 # Changelog
 
+- Editor: Codex
+- Updated at: 2026-11-07T22:22:06-08:00
+- Editing hostname: wsxrfv9090-omarchy
+- Editing session ID: codex:01a1b9c2-80b0-7f10-a2ee-6289ff624330
+
 ## Unreleased
+
+- Preserve executable shim paths (including mise's `uv` shim), validate uv's version identity, and report Python discovery failures without offering an unrelated installation.
 
 - 修复短参数（含 `-p3.13`、`-qP PACKAGE`、`-nfPATH` 等组合）的预同步转发，保留 Python、索引和构建参数。
 - 识别 preview、Python preference/fetch 与 trusted-host 等全局参数及别名，避免误把参数值识别为 uv 命令。

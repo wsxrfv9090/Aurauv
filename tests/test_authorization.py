@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 import subprocess
 import sys
@@ -9,6 +10,7 @@ import pytest
 from aurauv.config import load_config
 from aurauv.errors import AurauvError, CommandError
 from aurauv.models import AuraOptions
+from aurauv.process import CommandRunner
 from aurauv.runtime import ensure_python, ensure_uv_version
 
 
@@ -95,7 +97,11 @@ def test_explicit_uv_update_is_verified_after_update(tmp_path: Path) -> None:
 
 
 class PythonRunner:
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        diagnostic: str = "error: No interpreter found for Python 3.13 in search path",
+    ) -> None:
+        self.diagnostic = diagnostic
         self.installed = False
         self.commands: list[tuple[str, ...]] = []
 
@@ -104,7 +110,7 @@ class PythonRunner:
         self.commands.append(normalized)
         if "find" in normalized:
             if not self.installed:
-                raise CommandError(normalized, 2, "", "not found")
+                raise CommandError(normalized, 2, "", self.diagnostic)
             return subprocess.CompletedProcess(normalized, 0, str(Path(sys.executable).absolute()) + "\n", "")
         if "install" in normalized:
             self.installed = True
@@ -139,3 +145,44 @@ def test_explicit_python_install_uses_uv_then_rechecks(tmp_path: Path) -> None:
     assert runner.installed
     assert selected.executable == Path(sys.executable).resolve()
     assert selected.origin == "uv-installed Python 3.13"
+
+
+@pytest.mark.parametrize("diagnostic", [
+    "error: unexpected argument '--no-python-downloads' found",
+    "error: Could not acquire lock\n  cause: Permission denied",
+    "error: Failed to parse pyproject.toml",
+    "error: Unable to inspect interpreter",
+])
+def test_discovery_errors_never_offer_or_attempt_installation(tmp_path, diagnostic):
+    runner = PythonRunner(diagnostic)
+    with pytest.raises(AurauvError, match="Python discovery failed") as caught:
+        ensure_python(
+            Path("/fake/uv"), _config(tmp_path),
+            _aura(install_python=True, assume_yes=True), runner, target="project",
+        )
+    assert diagnostic in str(caught.value)
+    assert not runner.installed
+    assert len(runner.commands) == 1
+
+
+def test_empty_discovery_result_does_not_authorize_installation(tmp_path, monkeypatch):
+    runner = PythonRunner()
+    monkeypatch.setattr(
+        runner, "run",
+        lambda command, **kwargs: subprocess.CompletedProcess(command, 0, "", ""),
+    )
+    with pytest.raises(AurauvError, match="returned no interpreter path"):
+        ensure_python(
+            Path("/fake/uv"), _config(tmp_path),
+            _aura(install_python=True), runner, target="project",
+        )
+    assert not runner.installed
+
+
+def test_real_uv_missing_interpreter_remains_an_authorized_install_decision(tmp_path, uv_path):
+    config = replace(_config(tmp_path), python_request="9.99")
+    with pytest.raises(AurauvError, match="installation was not authorized"):
+        ensure_python(
+            uv_path, config, _aura(install_python=False),
+            CommandRunner(), target="project",
+        )

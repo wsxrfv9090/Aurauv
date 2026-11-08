@@ -20,6 +20,8 @@ _LOWER_BOUND = re.compile(r">=\s*(\d+(?:\.\d+){0,2})")
 
 
 def find_uv() -> Path:
+    """Find a runnable uv entrypoint without dereferencing executable shims."""
+
     configured = os.environ.get("AURAUV_UV")
     candidate = configured or shutil.which("uv")
     if not candidate:
@@ -27,7 +29,8 @@ def find_uv() -> Path:
             "uv was not found. Aurauv did not modify the project or environment. "
             "Install uv with Astral's official standalone installer, then retry."
         )
-    path = Path(candidate).expanduser().resolve()
+    # Dispatchers such as mise select the tool from the invoked symlink name.
+    path = Path(candidate).expanduser().absolute()
     if not path.is_file() or not os.access(path, os.X_OK):
         source = "AURAUV_UV" if configured else "PATH"
         raise AurauvError(
@@ -38,6 +41,8 @@ def find_uv() -> Path:
 
 
 def uv_version(uv: Path, runner: CommandRunner) -> tuple[str, tuple[int, ...]]:
+    """Run the selected entrypoint and validate its uv version response."""
+
     completed = runner.run(
         [str(uv), "--version"],
         cwd=Path.cwd(),
@@ -45,7 +50,13 @@ def uv_version(uv: Path, runner: CommandRunner) -> tuple[str, tuple[int, ...]]:
         announce=False,
     )
     output = (completed.stdout or completed.stderr or "").strip()
-    return output, parse_version(output)
+    match = re.match(r"^uv (\d+\.\d+\.\d+)(?=$|[\s.+-])", output)
+    if match is None:
+        raise AurauvError(
+            f"The executable {uv} did not report a uv version: {output!r}. "
+            "Check PATH or AURAUV_UV."
+        )
+    return output, parse_version(match.group(1))
 
 
 def _interactive(aura: AuraOptions) -> bool:
@@ -154,6 +165,12 @@ def _find_project_python(
     config: AurauvConfig,
     runner: CommandRunner,
 ) -> Path | None:
+    """Ask uv for an installed interpreter, preserving discovery failures.
+
+    Only uv's explicit missing-interpreter diagnostic permits an installation
+    offer. Unknown failures, including cache and configuration errors, propagate.
+    """
+
     command = [str(uv), "--no-python-downloads", "python", "find"]
     if config.python_request:
         command.append(config.python_request)
@@ -165,10 +182,21 @@ def _find_project_python(
             capture_output=True,
             announce=False,
         )
-    except CommandError:
-        return None
+    except CommandError as exc:
+        if exc.returncode == 2 and re.match(
+            r"^error: No interpreter found\b", exc.stderr.strip()
+        ):
+            return None
+        raise AurauvError(
+            f"Python discovery failed; no Python installation was attempted.\n{exc}"
+        ) from exc
     output = (completed.stdout or "").strip()
-    return Path(output.splitlines()[-1]).resolve() if output else None
+    if not output:
+        raise AurauvError(
+            "Python discovery returned no interpreter path; "
+            "no Python installation was attempted."
+        )
+    return Path(output.splitlines()[-1]).resolve()
 
 
 def ensure_python(
