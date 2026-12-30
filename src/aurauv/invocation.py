@@ -41,7 +41,7 @@ _VALUE_OPTIONS = {
     "--aura-target",
 }
 
-_UV_GLOBAL_VALUE_OPTIONS = {
+UV_GLOBAL_VALUE_OPTIONS = {
     "--allow-insecure-host",
     "--trusted-host",
     "--cache-dir",
@@ -53,6 +53,8 @@ _UV_GLOBAL_VALUE_OPTIONS = {
     "--python-fetch",
     "--preview-features",
     "--preview-feature",
+    "--tls-ca-store",
+    "--variants-target",
 }
 
 
@@ -175,7 +177,7 @@ def parse_invocation(argv: Sequence[str]) -> ParsedInvocation:
         # Preserve uv global option/value pairs before looking for a subcommand.
         # Without this guard a directory literally named "sync" or "run" would
         # be misclassified as the uv command.
-        if token in _UV_GLOBAL_VALUE_OPTIONS:
+        if token in UV_GLOBAL_VALUE_OPTIONS:
             uv_args.append(token)
             index += 1
             if index >= len(raw):

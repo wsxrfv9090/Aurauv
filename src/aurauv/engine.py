@@ -9,7 +9,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
-from typing import Any, Iterable, Sequence
+from typing import Any, Collection, Iterable, Sequence
 
 from .config import load_config
 from .errors import (
@@ -17,6 +17,7 @@ from .errors import (
     CommandError,
     ProviderVerificationError,
 )
+from .invocation import UV_GLOBAL_VALUE_OPTIONS
 from .member_lock import reconcile_member_lock
 from .models import (
     AuraOptions,
@@ -40,9 +41,9 @@ from .runtime import (
 )
 from .state import (
     config_digest,
-    environment_identity,
     environment_python,
     read_route_state,
+    resolve_environment,
     write_state,
 )
 from .topology import discover_topology
@@ -64,12 +65,14 @@ _ROUTED_COMMANDS = {"sync", "run", "export"}
 _AURA_READ_ONLY_FLAGS = {"--check", "--dry-run", "--locked", "--frozen"}
 _MEMBER_CHECK_ONLY_FLAGS = {"--check", "--dry-run", "--locked", "--frozen"}
 _RUN_EPHEMERAL_FLAGS = {"--no-project", "--isolated", "--script", "-s", "--gui-script"}
+_BUILD_HASH_FLAGS = ("--require-build-hashes", "--no-require-build-hashes")
 
 # Options that belong to `uv run` before the child command.  We only need this
 # parser to separate uv's option stream from arguments passed to the program.
 # Unknown dash-prefixed options are retained until the first positional token,
 # which keeps the wrapper forward-compatible with newer uv releases.
 _RUN_VALUE_OPTIONS = {
+    *UV_GLOBAL_VALUE_OPTIONS,
     "--extra", "--no-extra", "--group", "--no-group", "--only-group",
     "--env-file", "--with", "--with-editable", "--with-requirements",
     "--package", "--python-platform", "--index", "--default-index",
@@ -80,13 +83,11 @@ _RUN_VALUE_OPTIONS = {
     "--no-editable-package", "--upgrade-group", "--prerelease-package",
     "--config-setting", "--config-settings-package",
     "--no-build-isolation-package", "--no-build-package",
-    "--no-binary-package", "--cache-dir", "--refresh-package", "--python",
-    "--color", "--allow-insecure-host", "--directory", "--project",
-    "--python-preference", "--python-fetch", "--preview-features",
-    "--max-recursion-depth",
-    "--config-file", "-w", "-P", "-C", "-f", "-i", "-p",
+    "--no-binary-package", "--refresh-package", "--python",
+    "--max-recursion-depth", "-w", "-P", "-C", "-f", "-i", "-p",
 }
 _RUN_FLAG_OPTIONS = {
+    *_BUILD_HASH_FLAGS,
     "--all-extras", "--no-dev", "--no-default-groups", "--all-groups",
     "--only-dev", "--no-editable", "--exact", "--no-env-file",
     "--isolated", "--active", "--no-sync", "--locked", "--frozen",
@@ -141,7 +142,38 @@ def _uv_option_tokens(token: str) -> tuple[str, ...]:
     return tuple(result)
 
 
-_SYNC_COPY_VALUE_OPTIONS = (
+def _uv_options(args: Sequence[str]) -> list[str]:
+    """Normalize uv aliases without interpreting anything after a separator."""
+    options = []
+    for token in args:
+        if token == "--":
+            break
+        options.extend(_uv_option_tokens(token))
+    return options
+
+
+def _copy_options(
+    options: Sequence[str], values: Collection[str], flags: Collection[str]
+) -> list[str]:
+    """Preserve value spelling and last-one-wins ordering in generated commands."""
+    copied = []
+    remaining = iter(options)
+    for token in remaining:
+        name, equals, _ = token.partition("=")
+        if name in values:
+            copied.append(token)
+            if not equals:
+                value = next(remaining, None)
+                if value is not None:
+                    copied.append(value)
+        elif name in flags:
+            copied.append(token)
+    return copied
+
+
+_SYNC_COPY_VALUE_OPTIONS = {
+    # The generated sync selects the owner project itself.
+    *(UV_GLOBAL_VALUE_OPTIONS - {"--project"}),
     "--extra", "--no-extra", "--group", "--no-group", "--only-group",
     "--package", "--python-platform", "--index", "--default-index",
     "--index-url", "--extra-index-url", "--find-links", "--index-strategy",
@@ -151,11 +183,10 @@ _SYNC_COPY_VALUE_OPTIONS = (
     "--no-editable-package", "--upgrade-group", "--prerelease-package",
     "--config-setting", "--config-settings-package",
     "--no-build-isolation-package", "--no-build-package",
-    "--no-binary-package", "--cache-dir", "--refresh-package", "--python",
-    "--color", "--allow-insecure-host", "--config-file", "--directory",
-    "--python-preference", "--python-fetch", "--preview-features",
-)
+    "--no-binary-package", "--refresh-package", "--python",
+}
 _SYNC_COPY_FLAGS = (
+    *_BUILD_HASH_FLAGS,
     "--no-dev", "--no-default-groups", "--all-groups", "--only-dev",
     "--no-editable", "--active", "--locked", "--frozen", "--all-packages",
     "--no-index", "--upgrade", "--no-sources", "--reinstall",
@@ -210,13 +241,19 @@ class AurauvEngine:
         self.provider_contracts: dict[str, dict[str, Any]] = {}
         self.python: PythonSelection | None = None
         self.environment: EnvironmentIdentity | None = None
+        self._forward_redirect = False
         self.uv_version_text = ""
         self.effective_aura = parsed.aura
         self.capabilities = _FULL_CAPABILITIES
 
+    def _lock_existence_check(self) -> bool:
+        return self.parsed.command == "lock" and contains_option(
+            self.parsed.uv_args, "--check-exists"
+        )
+
     def _execution_capabilities(self) -> ExecutionCapabilities:
         """Limit shorthand to existing-environment execution and retain uv policies."""
-        if self.parsed.script_path is not None:
+        if self.parsed.script_path is not None or self._lock_existence_check():
             return _READ_ONLY_CAPABILITIES
         option_view = (
             self._run_option_view()
@@ -316,33 +353,30 @@ class AurauvEngine:
                 else True
             ),
         )
-        if self.parsed.script_path is not None:
-            self.environment = environment_identity(
-                config, target="project", uv_args=topology_args,
-                current_prefix=Path(sys.prefix),
+        selected_target = target or self.effective_aura.target
+        self.environment, redirected = resolve_environment(
+            config,
+            target=selected_target,
+            uv_args=topology_args,
+            current_prefix=Path(sys.prefix),
+        )
+        if redirected:
+            self._forward_redirect = self._validate_redirect()
+        elif self.parsed.script_path is not None and not self._environment_python().is_file():
+            raise AurauvError(
+                f"No usable Python environment exists at {self.environment.path}. "
+                f"Run `aurauv sync` from {config.owner_root} to prepare it, "
+                "then retry the script. No environment was created."
             )
-            if not environment_python(self.environment).is_file():
-                raise AurauvError(
-                    f"No usable Python environment exists at {self.environment.path}. "
-                    f"Run `aurauv sync` from {config.owner_root} to prepare it, "
-                    "then retry the script. No environment was created."
-                )
         self.uv_version_text = ensure_uv_version(
             self.uv, config, self.effective_aura, self.runner
         )
-        selected_target = target or self.effective_aura.target
         self.python = ensure_python(
             self.uv,
             config,
             self.effective_aura,
             self.runner,
             target=selected_target,
-        )
-        self.environment = self.environment or environment_identity(
-            config,
-            target=selected_target,
-            uv_args=topology_args,
-            current_prefix=Path(sys.prefix),
         )
         self.providers = {
             name: build_provider(spec, config=config, runner=self.runner)
@@ -416,6 +450,33 @@ class AurauvEngine:
     def _child_env(self) -> dict[str, str]:
         return dict(child_environment(self.py))
 
+    def _validate_redirect(self) -> bool:
+        """Never turn a broken pointer into permission for uv to create a venv."""
+        path = self.env_identity.path
+        python = self._environment_python()
+        if (path / "pyvenv.cfg").is_file() and python.is_file() and os.access(python, os.X_OK):
+            return True
+
+        # Metadata-only commands can still work without an environment.
+        command = self.parsed.command
+        mutation_sync = command in {"add", "remove"} and not contains_option(
+            self.parsed.uv_args, "--no-sync"
+        )
+        special = self.parsed.special_command
+        if command in {"run", "sync"} or mutation_sync or (special and special[0] == "upgrade"):
+            raise AurauvError(
+                f"No usable Python environment exists at the redirect target {path}. "
+                "No environment was created."
+            )
+        return False
+
+    def _project_env(self) -> dict[str, str]:
+        env = self._child_env()
+        if self._forward_redirect:
+            # Older uv may reject the file or resolve it relative to the symlink.
+            env["UV_PROJECT_ENVIRONMENT"] = str(self.env_identity.path)
+        return env
+
     def _runtime_env(self, selections: dict[str, RouteSelection]) -> dict[str, str]:
         """Combine provider-owned runtime settings for child processes only.
 
@@ -434,7 +495,7 @@ class AurauvEngine:
                     if key in overrides and overrides[key] != value:
                         raise AurauvError(f"Providers supplied conflicting runtime values for {key}.")
                     overrides[key] = value
-        return {**self._child_env(), **overrides}
+        return {**self._project_env(), **overrides}
 
     def _environment_python(self) -> Path:
         return environment_python(self.env_identity)
@@ -515,8 +576,7 @@ class AurauvEngine:
         original = self.parsed.uv_args
         args = (
             *original[: self.parsed.command_index + 1],
-            *(part for token in original[self.parsed.command_index + 1 :]
-              for part in _uv_option_tokens(token)),
+            *_uv_options(original[self.parsed.command_index + 1 :]),
         )
         result = list(args[: self.parsed.command_index + 1])
         index = self.parsed.command_index + 1
@@ -572,22 +632,9 @@ class AurauvEngine:
             source[self.parsed.command_index + 1 :]
             if self.parsed.command_index is not None else source
         )
-        options = tuple(part for token in command_args for part in _uv_option_tokens(token))
+        options = _uv_options(command_args)
+        args.extend(_copy_options(options, _SYNC_COPY_VALUE_OPTIONS, _SYNC_COPY_FLAGS))
         existing_extras = set(option_values(source, "--extra"))
-        index = 0
-        while index < len(options):
-            token = options[index]
-            if token == "--":
-                break
-            name, equals, _ = token.partition("=")
-            if name in _SYNC_COPY_VALUE_OPTIONS:
-                args.append(token)
-                if not equals and index + 1 < len(options):
-                    index += 1
-                    args.append(options[index])
-            elif name in _SYNC_COPY_FLAGS:
-                args.append(token)
-            index += 1
         for extra in selected_extras(self.cfg, selections):
             if extra not in existing_extras:
                 args.extend(("--extra", extra))
@@ -610,7 +657,7 @@ class AurauvEngine:
             [str(self.uv), *args],
             cwd=cwd or self.cwd,
             capture_output=capture_output,
-            env=self._child_env(),
+            env=self._project_env(),
         )
 
     def _member_targets(self, *, all_members: bool = False) -> list[Any]:
@@ -647,6 +694,9 @@ class AurauvEngine:
             if upgrade_provider not in self.providers:
                 raise AurauvError(f"Unknown provider {upgrade_provider!r}.")
             packages = self.providers[upgrade_provider].protected_packages()
+        elif not check_only and self.parsed.command_index is not None:
+            options = _uv_options(self.parsed.uv_args[self.parsed.command_index + 1 :])
+            packages = tuple(option_values(options, "--upgrade-package"))
         offline = contains_option(self.parsed.uv_args, "--offline")
         for member in self._member_targets(all_members=all_members):
             reconcile_member_lock(
@@ -822,7 +872,9 @@ class AurauvEngine:
                 "Use explicit `aurauv run ...` for bypass, current-interpreter, "
                 "or isolated execution."
             )
-        if self.parsed.aura.no_route:
+        # uv alone decides whether the requested lock exists. Preparing a project
+        # or checking standalone lock freshness can change its exit status.
+        if self.parsed.aura.no_route or self._lock_existence_check():
             return self.passthrough()
         if command not in _MANAGED_COMMANDS:
             return self.passthrough()
@@ -938,6 +990,15 @@ class AurauvEngine:
         self, selections: dict[str, RouteSelection]
     ) -> list[str]:
         args = ["sync", "--locked", "--project", str(self.cfg.owner_root)]
+        # Restore from the old lock without replaying the failed mutation's upgrades.
+        # Relative variant targets still need the original directory and preview flags.
+        options = _uv_options(self.parsed.uv_args)
+        values = {"--tls-ca-store"}
+        flags = set(_BUILD_HASH_FLAGS)
+        if contains_option(options, "--variants-target"):
+            values.update(("--variants-target", "--directory", "--preview-features"))
+            flags.update(("--preview", "--no-preview"))
+        args.extend(_copy_options(options, values, flags))
         for extra in selected_extras(self.cfg, selections):
             args.extend(("--extra", extra))
         if contains_option(self.parsed.uv_args, "--offline"):
@@ -978,7 +1039,9 @@ class AurauvEngine:
                 f"{invalidation}"
             ) from failure
         try:
-            self._run_uv(self._rollback_sync_args(selections), cwd=self.cfg.owner_root)
+            args = self._rollback_sync_args(selections)
+            cwd = self.cwd if contains_option(args, "--variants-target") else self.cfg.owner_root
+            self._run_uv(args, cwd=cwd)
         except (AurauvError, CommandError) as rollback_error:
             invalidation = self._invalidate_transaction_state()
             raise AurauvError(
@@ -1011,7 +1074,7 @@ class AurauvEngine:
                     [str(self.uv), *self.parsed.uv_args],
                     cwd=self.cwd,
                     allowed_exit_codes=tuple(range(0, 256)),
-                    env=self._child_env(),
+                    env=self._project_env(),
                 )
                 if completed.returncode != 0:
                     rollback_attempted = True

@@ -103,30 +103,29 @@ def reconcile_member_lock(
     with tempfile.TemporaryDirectory(prefix=f"aurauv-{member.name}-lock-") as temporary:
         isolated = Path(temporary)
         _copy_context(member, isolated)
-        check = [str(uv), "lock", "--check", "--project", str(isolated)]
-        if offline:
-            check.insert(1, "--offline")
-        try:
-            runner.run(
-                check,
-                cwd=isolated,
-                capture_output=True,
-                env=env,
-                announce=False,
-            )
-        except CommandError as check_error:
-            if check_only:
-                raise AurauvError(
-                    f"Standalone lock for member {member.name!r} is stale or unresolvable. "
-                    f"Read-only mode did not modify it.\n{check_error}"
-                ) from check_error
-        else:
-            info(f"Standalone lock is current for member {member.name!r}.")
-            return False
-
         lock_command = [str(uv), "lock", "--project", str(isolated)]
         if offline:
             lock_command.insert(1, "--offline")
+        # A current lock can still pin an older version of a requested package.
+        if check_only or not upgrade_packages:
+            try:
+                runner.run(
+                    [*lock_command, "--check"],
+                    cwd=isolated,
+                    capture_output=True,
+                    env=env,
+                    announce=False,
+                )
+            except CommandError as check_error:
+                if check_only:
+                    raise AurauvError(
+                        f"Standalone lock for member {member.name!r} is stale or unresolvable. "
+                        f"Read-only mode did not modify it.\n{check_error}"
+                    ) from check_error
+            else:
+                info(f"Standalone lock is current for member {member.name!r}.")
+                return False
+
         for package in upgrade_packages:
             lock_command.extend(("--upgrade-package", package))
         runner.run(lock_command, cwd=isolated, env=env)

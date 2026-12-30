@@ -98,6 +98,9 @@ def test_global_separator_is_forwarded_without_consuming_aura_options() -> None:
     ("--preview-features", "all"),
     ("--preview-feature", "all"),
     ("--trusted-host", "localhost"),
+    ("--tls-ca-store", "system"),
+    ("--variants-target", "config.py"),
+    ("--variants-target", "run"),
 ])
 def test_current_global_value_options_do_not_hide_the_command(option, value) -> None:
     args = [option, value, "--aura-no-input", "sync"]
@@ -106,6 +109,15 @@ def test_current_global_value_options_do_not_hide_the_command(option, value) -> 
     assert parsed.command_index == 2
     assert parsed.uv_args == (option, value, "sync")
     assert parsed.aura.no_input is True
+
+
+def test_inline_global_values_keep_script_and_child_boundary():
+    flags = ["--tls-ca-store=bundled", "--variants-target=target file.py"]
+    parsed = parse_invocation([*flags, "--aura-no-input", "app.py", "--aura-yes"])
+    assert parsed.script_path == "app.py"
+    assert parsed.command_index == len(flags)
+    assert parsed.aura.no_input and not parsed.aura.assume_yes
+    assert parsed.uv_args == (*flags, "run", "--no-sync", "python", "app.py", "--aura-yes")
 
 
 @pytest.mark.parametrize("script", ["test1.py", "./tools/check.py", "/tmp/a file.py", "check.PY"])

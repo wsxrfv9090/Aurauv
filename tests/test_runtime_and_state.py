@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 import os
 import subprocess
+import sys
 
 import pytest
 
@@ -11,7 +12,7 @@ from aurauv.errors import AurauvError
 from aurauv.models import EnvironmentIdentity, RouteSelection, Topology
 from aurauv.process import CommandRunner
 from aurauv.runtime import find_uv, uv_version
-from aurauv.state import read_route_state, write_state
+from aurauv.state import environment_identity, environment_python, read_route_state, write_state
 
 
 def _configured_project(tmp_path: Path) -> tuple[Path, object]:
@@ -59,6 +60,62 @@ def test_find_uv_rejects_invalid_configured_executable(
     monkeypatch.setenv("AURAUV_UV", str(missing))
     with pytest.raises(AurauvError, match="not runnable"):
         find_uv()
+
+
+def test_redirect_uses_physical_parent_and_keys_state_by_destination(tmp_path, monkeypatch):
+    root, config = _configured_project(tmp_path)
+    member = root / "member"
+    member.mkdir()
+    monkeypatch.chdir(member)
+    monkeypatch.delenv("UV_PROJECT_ENVIRONMENT", raising=False)
+    pointer = tmp_path / "environments" / "pointer"
+    pointer.parent.mkdir()
+    (root / ".venv").symlink_to(pointer)
+
+    def identity():
+        return environment_identity(config, target="project", uv_args=(), current_prefix=tmp_path)
+
+    python = Path("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    first = pointer.parent / " first env"
+    second = tmp_path / "second"
+    pointer.write_bytes(b" first env\r\n")
+    original = identity()
+    assert environment_python(original) == first / python
+    pointer.write_bytes(str(second).encode("utf-8"))
+    redirected = identity()
+    assert environment_python(redirected) == second / python
+    assert redirected.state_path != original.state_path
+    monkeypatch.setenv("UV_PROJECT_ENVIRONMENT", str(second))
+    assert identity() == redirected
+
+
+@pytest.mark.parametrize("content", [b"", b"\r\n", b"\xff", b"env\0other", b"env\nother\n"])
+def test_invalid_redirect_does_not_select_an_interpreter(tmp_path, monkeypatch, content):
+    root, config = _configured_project(tmp_path)
+    monkeypatch.delenv("UV_PROJECT_ENVIRONMENT", raising=False)
+    (root / ".venv").write_bytes(content)
+    with pytest.raises(AurauvError, match="environment redirect"):
+        environment_identity(config, target="project", uv_args=(), current_prefix=tmp_path)
+    assert not (root / ".aurauv").exists()
+
+
+def test_current_active_and_explicit_environments_take_precedence_over_dot_venv(tmp_path, monkeypatch):
+    root, config = _configured_project(tmp_path)
+    (root / ".venv").write_bytes(b"\xff")
+    (root / "custom").mkdir()
+    (root / "custom/pointer").write_bytes(b"../selected\n")
+    monkeypatch.setenv("UV_PROJECT_ENVIRONMENT", "custom/pointer")
+    monkeypatch.setenv("VIRTUAL_ENV", str(tmp_path / "active"))
+
+    def identity(*args, target="project"):
+        return environment_identity(config, target=target, uv_args=args, current_prefix=tmp_path)
+
+    assert identity().path == root / "selected"
+    assert identity("--active", "--no-active").path == root / "selected"
+    assert identity("--no-active", "--active").path == tmp_path / "active"
+    current = identity("--active", target="current")
+    assert current.path == tmp_path
+    assert environment_python(current) == Path(sys.executable).absolute()
 
 
 def test_state_is_bound_to_existing_environment_and_machine_signature(

@@ -8,6 +8,7 @@ import os
 from typing import Any, Sequence
 
 from . import __version__
+from .errors import AurauvError
 from .models import (
     AurauvConfig,
     AurauvState,
@@ -21,13 +22,35 @@ from .utils import atomic_write_json, json_sha256, read_json, text_sha256, warn
 STATE_SCHEMA = 1
 
 
-def environment_identity(
+def _project_environment_path(path: Path) -> tuple[Path, bool]:
+    """Resolve a PEP 832 redirect once, before selecting state or an interpreter."""
+    try:
+        physical = path.resolve()
+        if not physical.is_file():
+            return physical, False
+        # Only a final LF or CRLF is a terminator. Spaces and '~' are path data.
+        value = physical.read_bytes().decode("utf-8")
+        if value.endswith("\n"):
+            value = value[:-1].removesuffix("\r")
+        if not value.strip() or any(char in value for char in "\r\n\0"):
+            raise ValueError("expected a single non-empty path")
+        target = (physical.parent / value).resolve()
+        if target.is_file():
+            raise ValueError("expected an environment directory")
+        return target, True
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise AurauvError(f"Invalid project environment redirect at {path}: {exc}") from exc
+
+
+def resolve_environment(
     config: AurauvConfig,
     *,
     target: str,
     uv_args: Sequence[str],
     current_prefix: Path,
-) -> EnvironmentIdentity:
+) -> tuple[EnvironmentIdentity, bool]:
+    """Return the selected identity and whether it came from a redirect file."""
+    redirected = False
     use_active = next(
         (arg == "--active" for arg in reversed(uv_args)
          if arg in {"--active", "--no-active"}),
@@ -37,16 +60,25 @@ def environment_identity(
         environment_path = current_prefix.resolve()
     elif use_active and os.environ.get("VIRTUAL_ENV"):
         environment_path = Path(os.environ["VIRTUAL_ENV"]).expanduser().resolve()
-    elif os.environ.get("UV_PROJECT_ENVIRONMENT"):
-        raw = Path(os.environ["UV_PROJECT_ENVIRONMENT"]).expanduser()
-        environment_path = (
-            raw.resolve() if raw.is_absolute() else (config.owner_root / raw).resolve()
-        )
     else:
-        environment_path = (config.owner_root / ".venv").resolve()
+        raw = Path(os.environ.get("UV_PROJECT_ENVIRONMENT") or ".venv").expanduser()
+        environment_path, redirected = _project_environment_path(config.owner_root / raw)
     identity = text_sha256(f"{target}\0{environment_path}")[:20]
     state_path = config.owner_root / config.state_directory / "state" / f"{identity}.json"
-    return EnvironmentIdentity(target=target, path=environment_path, state_path=state_path)
+    return EnvironmentIdentity(target=target, path=environment_path, state_path=state_path), redirected
+
+
+def environment_identity(
+    config: AurauvConfig,
+    *,
+    target: str,
+    uv_args: Sequence[str],
+    current_prefix: Path,
+) -> EnvironmentIdentity:
+    identity, _ = resolve_environment(
+        config, target=target, uv_args=uv_args, current_prefix=current_prefix,
+    )
+    return identity
 
 
 def config_digest(config: AurauvConfig) -> str:
@@ -140,14 +172,6 @@ def environment_python(environment: EnvironmentIdentity) -> Path:
 
         return Path(sys.executable).absolute()
     root = environment.path
-    if root.is_file() and not root.is_symlink():
-        try:
-            target = Path(root.read_text(encoding="utf-8").strip()).expanduser()
-        except OSError:
-            target = root
-        else:
-            if target:
-                root = target.resolve()
     if os.name == "nt":
         return root / "Scripts" / "python.exe"
     return root / "bin" / "python"

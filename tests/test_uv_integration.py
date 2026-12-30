@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tomllib
 
 import pytest
 
@@ -368,6 +369,211 @@ def test_uv_version_passthrough_does_not_require_project(tmp_path: Path, uv_path
     result = _run(tmp_path, uv_path, "--version")
     assert result.returncode == 0
     assert "uv " in result.stdout
+
+
+def _member_workspace(tmp_path: Path) -> tuple[Path, Path]:
+    root = tmp_path / "workspace"
+    member = root / "member"
+    member.mkdir(parents=True)
+    (root / "pyproject.toml").write_text(
+        '''[project]
+name = "root"
+version = "1.0"
+requires-python = ">=3.11"
+dependencies = ["leaf"]
+
+[project.optional-dependencies]
+local = []
+
+[tool.uv.sources]
+leaf = { workspace = true }
+[tool.uv.workspace]
+members = ["member"]
+
+[tool.aurauv]
+schema-version = 1
+python-install-policy = "never"
+uv-update-policy = "never"
+[tool.aurauv.routes.runtime]
+default = "local"
+providers = []
+[tool.aurauv.routes.runtime.options.local]
+extras = ["local"]
+[tool.aurauv.members.leaf]
+path = "member"
+distribution = "leaf"
+standalone-lock = "metadata"
+''', encoding="utf-8",
+    )
+    (member / "pyproject.toml").write_text(
+        '[project]\nname = "leaf"\nversion = "1.0"\nrequires-python = ">=3.11"\n'
+        '[tool.uv]\npackage = false\n', encoding="utf-8",
+    )
+    return root, member
+
+
+def test_check_exists_preserves_uv_result_and_skips_stale_member(tmp_path, uv_path):
+    root, member = _member_workspace(tmp_path)
+    locked = _run(member, uv_path, "--offline", "lock")
+    assert locked.returncode == 0, locked.stderr
+    standalone = member / "uv.lock"
+    original = standalone.read_bytes()
+    metadata = member / "pyproject.toml"
+    metadata.write_text(metadata.read_text(encoding="utf-8").replace("1.0", "2.0"), encoding="utf-8")
+    # Update only the owner lock, leaving the independent member stale.
+    subprocess.run([uv_path, "--offline", "lock"], cwd=root, check=True)
+    owner_lock = root / "uv.lock"
+    current = owner_lock.read_bytes()
+    exists = _run(member, uv_path, "--offline", "--aura-yes", "lock", "--check-exists")
+    assert exists.returncode == 0, exists.stderr
+    assert standalone.read_bytes() == original
+    checked = _run(member, uv_path, "--offline", "lock", "--check")
+    assert checked.returncode != 0 and "Standalone lock" in checked.stderr
+    assert owner_lock.read_bytes() == current
+
+    owner_lock.unlink()
+    for content in (None, b"invalid lock"):
+        if content is not None:
+            owner_lock.write_bytes(content)
+        args = ["--offline", "lock", "--check-exists"]
+        native = subprocess.run([uv_path, *args], cwd=member, capture_output=True)
+        result = _run(member, uv_path, *args)
+        assert result.returncode == native.returncode != 0
+        assert (owner_lock.read_bytes() if owner_lock.exists() else None) == content
+    assert standalone.read_bytes() == original
+    assert not (root / ".aurauv").exists()
+    assert not (root / ".venv").exists()
+    assert not (member / ".venv").exists()
+
+
+def test_member_run_and_script_follow_owner_redirect(tmp_path, uv_path):
+    root, member = _member_workspace(tmp_path)
+    target = tmp_path / "envs" / "managed"
+    subprocess.run(
+        [uv_path, "venv", "--offline", "--python", sys.executable, target],
+        cwd=tmp_path, check=True,
+    )
+    pointer = target.parent / "pointer"
+    pointer.write_bytes(b"managed\r\n")
+    (root / ".venv").symlink_to(pointer)
+    (member / "prefix.py").write_text("import sys\nprint(sys.prefix)\n", encoding="utf-8")
+    shortcut = _run(member, uv_path, "--offline", "prefix.py")
+    assert shortcut.returncode == 0, shortcut.stderr
+    assert str(target) in shortcut.stdout.splitlines()
+    assert not (root / ".aurauv").exists()
+    result = _run(member, uv_path, "--offline", "run", "python", "prefix.py")
+    assert result.returncode == 0, result.stderr
+    assert str(target) in result.stdout.splitlines()
+    (state,) = (root / ".aurauv/state").glob("*.json")
+    payload = json.loads(state.read_text(encoding="utf-8"))
+    assert payload["environment_path"] == str(target)
+    assert Path(payload["python_executable"]).parent.parent == target
+    assert not (member / ".venv").exists()
+
+
+@pytest.mark.parametrize("source", [".venv", "custom"])
+def test_member_redirect_ignores_same_named_workspace_environment(
+    tmp_path, uv_path, monkeypatch, source,
+):
+    root, member = _member_workspace(tmp_path)
+    target = tmp_path / "envs" / "managed"
+    wrong = root / "managed"
+    for path in (target, wrong):
+        subprocess.run(
+            [uv_path, "venv", "--offline", "--python", sys.executable, path],
+            cwd=tmp_path, check=True,
+        )
+    pointer = target.parent / "pointer"
+    pointer.write_bytes(b"managed\r\n")
+    (root / source).symlink_to(pointer)
+    monkeypatch.delenv("UV_PROJECT_ENVIRONMENT", raising=False)
+    if source != ".venv":
+        monkeypatch.setenv("UV_PROJECT_ENVIRONMENT", source)
+    (member / "prefix.py").write_text(
+        'import os, sys\nprint(sys.prefix)\nprint("project", os.getenv("UV_PROJECT_ENVIRONMENT"))\n',
+        encoding="utf-8",
+    )
+
+    def check_run(prefix, project_env, *args):
+        result = _run(member, uv_path, "--offline", *args)
+        assert result.returncode == 0, result.stderr
+        assert str(prefix) in result.stdout.splitlines()
+        assert f"project {project_env}" in result.stdout.splitlines()
+
+    check_run(target, target, "prefix.py")
+    with monkeypatch.context() as patch:
+        patch.setenv("VIRTUAL_ENV", str(wrong))
+        check_run(wrong, os.getenv("UV_PROJECT_ENVIRONMENT"), "run", "--active", "--no-sync",
+                  "python", "prefix.py")
+        patch.setenv("UV_PROJECT_ENVIRONMENT", "managed")
+        check_run(wrong, "managed", "run", "--no-sync", "python", "prefix.py")
+    assert not (root / ".aurauv").exists()
+    assert not (root / "uv.lock").exists()
+
+    # Only the environment used by the generated sync can pass the import check.
+    wheel = make_wheel(tmp_path, "redirect-dep", "redirect_dep")
+    with (root / "pyproject.toml").open("a", encoding="utf-8") as file:
+        file.write(
+            f'\n[dependency-groups]\ndev = ["redirect-dep @ {wheel.as_uri()}"]\n'
+            '[tool.aurauv.verify]\nimports = ["redirect_dep"]\n'
+        )
+    check_run(target, target, "run", "python", "prefix.py")
+    (state,) = (root / ".aurauv/state").glob("*.json")
+    payload = json.loads(state.read_text(encoding="utf-8"))
+    assert payload["environment_path"] == str(target)
+    assert Path(payload["python_executable"]).parent.parent == target
+    assert not list(wrong.rglob("redirect_dep"))
+    assert not (member / ".venv").exists()
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_redirect_cannot_create_a_missing_or_empty_environment(tmp_path, uv_path, existing):
+    root, member = _member_workspace(tmp_path)
+    target = tmp_path / "envs" / "managed"
+    target.parent.mkdir()
+    if existing:
+        target.mkdir()
+    pointer = target.parent / "pointer"
+    pointer.write_bytes(b"managed\n")
+    (root / ".venv").symlink_to(pointer)
+    for args in (("sync",), ("run", "python", "-V"), ("prefix.py",)):
+        result = _run(member, uv_path, "--offline", *args)
+        assert result.returncode != 0
+        assert "No usable Python environment" in result.stderr
+        assert target.exists() == existing
+        assert not list(target.glob("*"))
+        assert not (root / "managed").exists()
+        assert not (root / ".aurauv").exists()
+        assert not (root / "uv.lock").exists()
+        assert not (member / "uv.lock").exists()
+        assert not (member / ".venv").exists()
+        assert (root / ".venv").is_symlink()
+        assert pointer.read_bytes() == b"managed\n"
+
+
+@pytest.mark.parametrize("upgrade", [["--upgrade-package", "leaf-dep"], ["-Pleaf-dep"]])
+def test_offline_package_upgrade_reaches_both_current_locks(tmp_path, uv_path, monkeypatch, upgrade):
+    root, member = _member_workspace(tmp_path)
+    with (member / "pyproject.toml").open("a", encoding="utf-8") as file:
+        file.write('\n[project.optional-dependencies]\nlocal = ["leaf-dep"]\n')
+    wheels = tmp_path / "wheels"
+    wheels.mkdir()
+    monkeypatch.setenv("UV_FIND_LINKS", wheels.as_uri())
+    monkeypatch.setenv("UV_NO_INDEX", "1")
+
+    def lock_and_check(version, *options):
+        result = _run(member, uv_path, "--offline", "lock", *options)
+        assert result.returncode == 0, result.stderr
+        for folder in (root, member):
+            packages = tomllib.loads((folder / "uv.lock").read_text(encoding="utf-8"))["package"]
+            assert {p["name"]: p["version"] for p in packages}["leaf-dep"] == version
+
+    make_wheel(wheels, "leaf-dep", "leaf_dep", "1.0")
+    lock_and_check("1.0")
+    make_wheel(wheels, "leaf-dep", "leaf_dep", "2.0")
+    lock_and_check("1.0", "--check")
+    lock_and_check("2.0", *upgrade)
+    assert not (member / ".venv").exists()
 
 
 def _git(cwd: Path, *args: str) -> None:

@@ -71,9 +71,10 @@ def test_normal_sync_keeps_existing_mutating_capabilities(
     assert capabilities.may_write_state is True
 
 
-def test_script_shortcut_disables_setup_even_with_explicit_setup_flags(tmp_path, uv_path, monkeypatch):
+@pytest.mark.parametrize("args", [["app.py"], ["lock", "--check-exists"]])
+def test_read_only_disables_setup_even_with_explicit_setup_flags(args, tmp_path, uv_path, monkeypatch):
     engine = _engine(
-        ["--aura-yes", "--aura-install-python", "--aura-update-uv", "app.py"],
+        ["--aura-yes", "--aura-install-python", "--aura-update-uv", *args],
         tmp_path=tmp_path, uv_path=uv_path, monkeypatch=monkeypatch,
     )
     capabilities = engine._execution_capabilities()
@@ -277,16 +278,24 @@ def _prepared_mutation_engine(
     return engine
 
 
+@pytest.mark.parametrize("policy,upgrade", [
+    ([], []),
+    (["--tls-ca-store", "system", "--preview-features", "wheel-variants",
+      "--variants-target=target file.toml", "--no-require-build-hashes",
+      "--require-build-hashes"], ["--upgrade-package", "example"]),
+])
 def test_mutation_verification_failure_restores_metadata_and_environment(
     tmp_path: Path,
     uv_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    policy: list[str],
+    upgrade: list[str],
 ) -> None:
     root, config = _mutation_project(tmp_path)
     original_pyproject = (root / "pyproject.toml").read_bytes()
     original_lock = (root / "uv.lock").read_bytes()
     engine = _prepared_mutation_engine(
-        ["add", "example"],
+        ["add", *policy, *upgrade, "example"],
         root=root,
         config=config,
         uv_path=uv_path,
@@ -309,7 +318,6 @@ def test_mutation_verification_failure_restores_metadata_and_environment(
     monkeypatch.setattr(engine, "_run_uv", run_uv)
     monkeypatch.setattr(engine, "_reconcile_members", lambda **kwargs: None)
     monkeypatch.setattr(engine, "_select", lambda: {"runtime": selection})
-    monkeypatch.setattr(engine, "_fresh_sync_args", lambda selections: ["sync"])
     monkeypatch.setattr(
         engine,
         "_verify_with_runtime_fallback",
@@ -324,9 +332,9 @@ def test_mutation_verification_failure_restores_metadata_and_environment(
     assert (root / "pyproject.toml").read_bytes() == original_pyproject
     assert (root / "uv.lock").read_bytes() == original_lock
     assert calls == [
-        ["add", "--no-sync", "example"],
-        ["sync"],
-        ["sync", "--locked", "--project", str(root), "--extra", "local"],
+        ["add", "--no-sync", *policy, *upgrade, "example"],
+        ["sync", "--project", str(root), *policy, *upgrade, "--extra", "local"],
+        ["sync", "--locked", "--project", str(root), *policy, "--extra", "local"],
     ]
     assert not engine.env_identity.state_path.exists()
 
@@ -455,6 +463,41 @@ def test_repair_sync_ignores_child_flags_by_default(tmp_path, uv_path, monkeypat
     assert '--group' not in sync
 
 
+@pytest.mark.parametrize("options", [
+    ["--tls-ca-store", "system", "--variants-target", "targets with spaces.toml"],
+    ["--variants-target=run", "--tls-ca-store=bundled"],
+])
+def test_run_sync_preserves_uv_values_and_hash_policy_before_child(
+    options, tmp_path, uv_path, monkeypatch,
+):
+    flags = ["--no-require-build-hashes", *options, "--group", "dev", "--require-build-hashes"]
+    child = ["python", "--no-require-build-hashes", "--variants-target", "child", "--help"]
+    engine = _engine(["run", *flags, *child], tmp_path=tmp_path, uv_path=uv_path, monkeypatch=monkeypatch)
+    root, engine.config = _mutation_project(tmp_path)
+    engine.config.routes.clear()
+    view = engine._run_option_view()
+    assert view == ("run", *flags)
+    expected = ["sync", "--project", str(root), *flags]
+    assert engine._fresh_sync_args({}, source_args=view, inexact=True) == [*expected, "--inexact"]
+    assert engine._fresh_sync_args({}) == expected
+    assert engine._fresh_sync_args({}, reinstall_packages=["demo"]) == [
+        *expected, "--reinstall-package", "demo",
+    ]
+
+
+@pytest.mark.parametrize("command", ["run", "add", "remove", "sync"])
+def test_generated_sync_keeps_global_prefix_and_build_policy_order(
+    command, tmp_path, uv_path, monkeypatch,
+):
+    prefix = ["--variants-target", "config.py", "--tls-ca-store=system"]
+    policy = ["--require-build-hashes", "--offline", "--no-require-build-hashes"]
+    argv = [*prefix, command, *policy, "--", "example", "--require-build-hashes"]
+    engine = _engine(argv, tmp_path=tmp_path, uv_path=uv_path, monkeypatch=monkeypatch)
+    root, engine.config = _mutation_project(tmp_path)
+    engine.config.routes.clear()
+    assert engine._fresh_sync_args({}) == [*prefix, "sync", "--project", str(root), *policy]
+
+
 def test_explicit_run_separator_keeps_child_options_out_of_sync(tmp_path, uv_path, monkeypatch):
     engine = _engine(['run', '--offline', '--', 'python', '--isolated', '--group', 'child'], tmp_path=tmp_path, uv_path=uv_path, monkeypatch=monkeypatch)
     assert engine._run_option_view() == ('run', '--offline')
@@ -488,6 +531,7 @@ def test_run_aliases_and_attached_values_reach_presync(short, expected, tmp_path
     ["--help", "sync"], ["--version", "sync"], ["-V", "sync"],
     ["-vh", "sync"], ["run", "-qs", "app.py"],
     ["run", "--no_workspace", "python"],
+    ["lock", "--check-exists"],
 ])
 def test_native_early_exit_and_script_aliases_never_prepare_project(args, tmp_path, uv_path, monkeypatch):
     engine = _engine(args, tmp_path=tmp_path, uv_path=uv_path, monkeypatch=monkeypatch)
