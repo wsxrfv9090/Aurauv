@@ -19,6 +19,13 @@
 - 修复 `run -m` / `-s` 选项边界，子程序参数不再影响路由、repair 或 fallback 同步。
 - 在 uv 0.12.21 上验证；不提高 minimum-uv，也不自动升级用户的 uv。
 
+## 0.3.1 — 2026-12-29
+
+- 适配 uv 0.14.0，区分 `lock --check-exists` 和 `lock --check`，同步时保留证书库、wheel 变体目标和构建依赖哈希选项。
+- 同步、运行、验证和路由状态记录统一使用 PEP 832 重定向后的实际环境。
+- 修复定向升级包或 provider 时跳过 member 独立锁文件的问题。
+- 将构建依赖下限提高到 `setuptools>=77.0.3` 以支持 MIT 许可证元数据，新增开发环境锁文件并更新四份 zipapp。
+
 ## 0.2.0 — 2026-09-02
 
 - 新增 `exclusive-distribution` provider，管理共享同一 import name 的互斥发行包族。

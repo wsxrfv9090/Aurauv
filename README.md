@@ -622,6 +622,11 @@ aurauv \
 
 它不是依赖锁，也不代替 `uv.lock`。它只保存某个实际环境上一次成功验证的 route 选择和证据。
 
+如果项目根目录（workspace 中为外层根目录）的 `.venv` 或 `UV_PROJECT_ENVIRONMENT` 指向
+PEP 832 重定向文件，Aurauv 会以该文件实际所在的目录为基准解析相对路径。
+同步、运行、导入检查和状态记录都使用解析后的目标环境。目标环境缺失或没有
+可用的 Python 时，`sync` 和 `run` 会报错，不会另建环境。
+
 状态按以下信息失效：
 
 - environment owner；
@@ -687,7 +692,7 @@ uv run --no-sync ...
 执行子命令，避免 uv 在第二阶段再次用未路由的默认条件同步。
 
 Aurauv以首个子程序 positional argument（含 stdin 的 `-`）或 `--` 作为参数边界。
-当前已按 uv 0.12.21 验证长短参数、短参数组合和 module/script 模式；子程序的
+已在 uv 0.12.21 上验证长短参数、短参数组合和 module/script 模式。子程序的
 `--isolated`、`--group`、`--help` 等参数不会参与项目路由或预同步。
 uv 自身的 help/version 请求直接转发，不触发项目准备或同步。
 
@@ -697,11 +702,23 @@ uv 自身的 help/version 请求直接转发，不触发项目准备或同步。
 环境，但不会触发 Aurauv 自身的 uv update、Python install、member lock refresh、
 provider repair/resync 或 state 写入。`--check` / `--dry-run` 同样遵守该副作用边界。
 
+在 uv 0.14.0 上，两种只读检查的范围不同。
+
+- `aurauv lock --check-exists` 直接交给 uv 检查根锁文件是否存在，保留 uv 的退出码。
+  它不核对项目声明，也不检查或刷新 member 的独立锁文件。
+- `aurauv lock --check` 检查根 `uv.lock` 是否与项目声明一致，再检查配置了
+  独立锁文件的各个 member。任一锁文件过期都会报错，检查过程不会改写锁文件。
+
 ### `--all-extras`
 
 受管 route 使用 mutually exclusive extras（互斥 extras）时，Aurauv拒绝 `--all-extras`，因为它会破坏“每个 route 恰好一个 option”的合同。
 
 ### 已知 uv 参数边界
+
+在 uv 0.14.0 上，Aurauv 为 `run`、`add` 和 `remove` 生成同步命令时，会保留
+`--tls-ca-store` 指定的 CA 证书库和 `--variants-target` 指定的 wheel 变体目标。
+`--require-build-hashes` 要求所有构建依赖提供哈希，`--no-require-build-hashes`
+取消这一要求。两个开关按原顺序转发。使用旧版 uv 时，请先确认该版本支持相应选项。
 
 Aurauv为 `add/remove/run` 重建 routed sync 时维护显式参数表；未来新增的有值参数
 仍可能需要更新此表。以下语义尚未完整建模：
@@ -740,6 +757,11 @@ metadata-files = ["pyproject.toml", "uv.lock", "README.md"]
 - metadata-files 不完整。
 
 这不是全盘扫描，而是显式协议。未来复杂 member 可以新增另一种 standalone-lock strategy，而不是让核心猜测要复制哪些文件。
+
+定向升级单个包可用 `aurauv lock --upgrade-package polars`（简写 `-P polars`）。
+即使根锁文件和 member 的独立锁文件都与项目声明一致，uv 也会重新解析指定的包。
+若要升级 provider 管理的整个包族，例如 PyTorch，可用 `aurauv aura upgrade pytorch`。
+Aurauv 会按 provider 声明的包名更新所属 member 的独立锁文件（如有）和根锁文件，再同步并验证环境。
 
 管理命令：
 
